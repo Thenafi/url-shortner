@@ -3,34 +3,145 @@
  * Zero CSS, simple interface with Supabase backend
  */
 
-// Helper: Generate random short code
+// Paths the worker uses itself; they can never be short codes
+const RESERVED_CODES = new Set(['short', 'api-short', 'api-docs']);
+// Allowed characters for custom short codes
+const SHORT_CODE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+// Helper: Generate random short code (cryptographically random, no modulo bias)
 function generateShortCode(length = 6) {
   const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const limit = 256 - (256 % chars.length);
   let code = '';
-  for (let i = 0; i < length; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  while (code.length < length) {
+    const bytes = crypto.getRandomValues(new Uint8Array(length * 2));
+    for (const byte of bytes) {
+      if (byte < limit && code.length < length) {
+        code += chars[byte % chars.length];
+      }
+    }
   }
   return code;
 }
 
+// Helper: Escape text for safe use inside HTML (element content and quoted attributes)
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Helper: HTML response with headers that stop the page being framed or sniffed
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=UTF-8',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'same-origin'
+    }
+  });
+}
+
+// Helper: Returns an error message if the URL is not an absolute http(s) URL, else null
+function validateDestinationUrl(value) {
+  if (!value) return 'URL is required.';
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return 'URL must be a full address starting with http:// or https://.';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return 'URL must start with http:// or https://.';
+  }
+  return null;
+}
+
+// Helper: Returns an error message if a custom short code is not allowed, else null
+function validateCustomCode(code) {
+  if (!SHORT_CODE_PATTERN.test(code)) {
+    return 'Custom short code may only use letters, numbers, "-" and "_" (max 64 characters).';
+  }
+  if (RESERVED_CODES.has(code.toLowerCase())) {
+    return `"${code}" is reserved. Please choose a different code.`;
+  }
+  return null;
+}
+
+// Helper: Constant-time string comparison (avoids leaking secrets through timing)
+function safeEqual(a, b) {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(String(a));
+  const bBytes = encoder.encode(String(b));
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < bBytes.length; i++) {
+    diff |= (aBytes[i] ?? 0) ^ bBytes[i];
+  }
+  return diff === 0;
+}
+
 // Helper: Basic Auth verification
 function verifyBasicAuth(request, env) {
+  // Refuse everything if the credentials are not configured
+  if (!env.BASIC_AUTH_USER || !env.BASIC_AUTH_PASS) {
+    return false;
+  }
+
   const authHeader = request.headers.get('Authorization');
   if (!authHeader || !authHeader.startsWith('Basic ')) {
     return false;
   }
-  
-  const base64Credentials = authHeader.substring(6);
-  const credentials = atob(base64Credentials);
-  const [username, password] = credentials.split(':');
-  
-  return username === env.BASIC_AUTH_USER && password === env.BASIC_AUTH_PASS;
+
+  let credentials;
+  try {
+    credentials = atob(authHeader.substring(6));
+  } catch {
+    return false; // Malformed base64
+  }
+
+  // Split at the first colon only, so passwords may contain ":"
+  const separator = credentials.indexOf(':');
+  if (separator === -1) {
+    return false;
+  }
+  const username = credentials.slice(0, separator);
+  const password = credentials.slice(separator + 1);
+
+  // Evaluate both comparisons so timing does not reveal which one failed
+  const userOk = safeEqual(username, env.BASIC_AUTH_USER);
+  const passOk = safeEqual(password, env.BASIC_AUTH_PASS);
+  return userOk && passOk;
 }
 
 // Helper: API Key verification
 function verifyApiKey(request, env) {
+  // Refuse everything if the secret is not configured
+  if (!env.API_SECRET) {
+    return false;
+  }
   const apiKey = request.headers.get('X-API-Key');
-  return apiKey === env.API_SECRET;
+  return !!apiKey && safeEqual(apiKey, env.API_SECRET);
+}
+
+// Helper: Block cross-site form posts (CSRF). Browsers attach saved Basic Auth
+// credentials to cross-site requests, so a POST to /short must come from this site.
+function isSameOriginRequest(request) {
+  const expectedOrigin = new URL(request.url).origin;
+  const origin = request.headers.get('Origin');
+  if (origin) {
+    return origin === expectedOrigin;
+  }
+  const fetchSite = request.headers.get('Sec-Fetch-Site');
+  if (fetchSite) {
+    return fetchSite === 'same-origin' || fetchSite === 'none';
+  }
+  // No browser headers at all: a non-browser client (e.g. curl), which cannot be a CSRF victim
+  return true;
 }
 
 // Helper: Require Basic Auth (returns 401 response if not authenticated)
@@ -148,9 +259,7 @@ function handleIndex() {
 </html>
   `;
   
-  return new Response(html, {
-    headers: { 'Content-Type': 'text/html' }
-  });
+  return htmlResponse(html);
 }
 
 async function handleShortUI(request, env) {
@@ -161,6 +270,10 @@ async function handleShortUI(request, env) {
   
   // Handle POST request (form submission)
   if (request.method === 'POST') {
+    if (!isSameOriginRequest(request)) {
+      return new Response('Cross-site form submissions are not allowed.', { status: 403 });
+    }
+
     const formData = await request.formData();
     const action = String(formData.get('action') || 'create').trim().toLowerCase();
     const origin = new URL(request.url).origin;
@@ -184,7 +297,7 @@ async function handleShortUI(request, env) {
           return new Response(`Error deleting short URL: ${errorText}`, { status: 400 });
         }
         
-        const shortUrl = `${origin}/${deleteCode}`;
+        const shortUrl = `${origin}/${encodeURIComponent(deleteCode)}`;
         const html = `
 <!DOCTYPE html>
 <html>
@@ -195,15 +308,13 @@ async function handleShortUI(request, env) {
 </head>
 <body>
   <h1>Short URL Deleted</h1>
-  <p><strong>Deleted:</strong> ${shortUrl}</p>
+  <p><strong>Deleted:</strong> ${escapeHtml(shortUrl)}</p>
   <p><a href="/short">Back to URL Manager</a></p>
 </body>
 </html>
         `;
-        
-        return new Response(html, {
-          headers: { 'Content-Type': 'text/html' }
-        });
+
+        return htmlResponse(html);
       }
       
       if (action === 'update') {
@@ -213,7 +324,12 @@ async function handleShortUI(request, env) {
         if (!updateCode || !updatedUrl) {
           return new Response('Short code and new URL are required for update.', { status: 400 });
         }
-        
+
+        const updateUrlError = validateDestinationUrl(updatedUrl);
+        if (updateUrlError) {
+          return new Response(updateUrlError, { status: 400 });
+        }
+
         const existing = await getShortUrl(env, updateCode);
         if (!existing) {
           return new Response(`Short code "${updateCode}" not found.`, { status: 404 });
@@ -225,7 +341,7 @@ async function handleShortUI(request, env) {
           return new Response(`Error updating short URL: ${errorText}`, { status: 400 });
         }
         
-        const shortUrl = `${origin}/${updateCode}`;
+        const shortUrl = `${origin}/${encodeURIComponent(updateCode)}`;
         const html = `
 <!DOCTYPE html>
 <html>
@@ -236,17 +352,15 @@ async function handleShortUI(request, env) {
 </head>
 <body>
   <h1>Short URL Updated</h1>
-  <p><strong>Short URL:</strong> <a href="${shortUrl}">${shortUrl}</a></p>
-  <p><strong>Previous URL:</strong> ${existing.original_url}</p>
-  <p><strong>New URL:</strong> ${updatedUrl}</p>
+  <p><strong>Short URL:</strong> <a href="${escapeHtml(shortUrl)}">${escapeHtml(shortUrl)}</a></p>
+  <p><strong>Previous URL:</strong> ${escapeHtml(existing.original_url)}</p>
+  <p><strong>New URL:</strong> ${escapeHtml(updatedUrl)}</p>
   <p><a href="/short">Back to URL Manager</a></p>
 </body>
 </html>
         `;
-        
-        return new Response(html, {
-          headers: { 'Content-Type': 'text/html' }
-        });
+
+        return htmlResponse(html);
       }
       
       if (action !== 'create') {
@@ -256,10 +370,18 @@ async function handleShortUI(request, env) {
       const originalUrl = String(formData.get('url') || '').trim();
       const customCode = String(formData.get('custom_code') || '').trim();
       
-      if (!originalUrl) {
-        return new Response('URL is required', { status: 400 });
+      const urlError = validateDestinationUrl(originalUrl);
+      if (urlError) {
+        return new Response(urlError, { status: 400 });
       }
-      
+
+      if (customCode) {
+        const codeError = validateCustomCode(customCode);
+        if (codeError) {
+          return new Response(codeError, { status: 400 });
+        }
+      }
+
       // Use custom code or generate random one, with retry logic for random codes
       let shortCode = customCode || generateShortCode();
       const maxRetries = 5;
@@ -310,18 +432,16 @@ async function handleShortUI(request, env) {
   <h1>URL Shortened Successfully!</h1>
   <p>
     <strong>Short URL:</strong>
-    <button onclick="navigator.clipboard.writeText('${shortUrl}'); const btn = this; btn.innerText = 'Copied!'; setTimeout(() => btn.innerText = 'Copy', 2000);" style="margin-right: 8px; cursor: pointer;">Copy</button>
-    <a href="${shortUrl}">${shortUrl}</a>
+    <button data-url="${escapeHtml(shortUrl)}" onclick="navigator.clipboard.writeText(this.dataset.url); const btn = this; btn.innerText = 'Copied!'; setTimeout(() => btn.innerText = 'Copy', 2000);" style="margin-right: 8px; cursor: pointer;">Copy</button>
+    <a href="${escapeHtml(shortUrl)}">${escapeHtml(shortUrl)}</a>
   </p>
-  <p><strong>Original URL:</strong> ${originalUrl}</p>
+  <p><strong>Original URL:</strong> ${escapeHtml(originalUrl)}</p>
   <p><a href="/short">Back to URL Manager</a></p>
 </body>
 </html>
       `;
-      
-      return new Response(html, {
-        headers: { 'Content-Type': 'text/html' }
-      });
+
+      return htmlResponse(html);
       
     } catch (error) {
       return new Response(`Error: ${error.message}`, { status: 500 });
@@ -393,9 +513,7 @@ async function handleShortUI(request, env) {
 </html>
   `;
   
-  return new Response(html, {
-    headers: { 'Content-Type': 'text/html' }
-  });
+  return htmlResponse(html);
 }
 
 async function handleApiShort(request, env) {
@@ -422,7 +540,25 @@ async function handleApiShort(request, env) {
           headers: { 'Content-Type': 'application/json' }
         });
       }
-      
+
+      const urlError = typeof originalUrl === 'string' ? validateDestinationUrl(originalUrl.trim()) : 'url must be a string';
+      if (urlError) {
+        return new Response(JSON.stringify({ error: urlError }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      if (custom_code !== undefined && custom_code !== null && custom_code !== '') {
+        const codeError = typeof custom_code === 'string' ? validateCustomCode(custom_code) : 'custom_code must be a string';
+        if (codeError) {
+          return new Response(JSON.stringify({ error: codeError }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+      }
+
       // Use custom code or generate random one, with retry logic for random codes
       let shortCode = custom_code || generateShortCode();
       const maxRetries = 5;
@@ -432,7 +568,7 @@ async function handleApiShort(request, env) {
       
       // Retry loop for random codes (not custom codes)
       while (retries < maxRetries) {
-        response = await insertShortUrl(env, shortCode, originalUrl);
+        response = await insertShortUrl(env, shortCode, originalUrl.trim());
         
         // Success
         if (response.ok) {
@@ -512,8 +648,25 @@ async function handleApiShort(request, env) {
   // DELETE - Delete short URL
   if (request.method === 'DELETE' && code) {
     try {
-      await deleteShortUrl(env, code);
-      
+      const deleteResponse = await deleteShortUrl(env, code);
+
+      if (!deleteResponse.ok) {
+        const errorText = await deleteResponse.text();
+        return new Response(JSON.stringify({ error: `Failed to delete short URL: ${errorText}` }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      // 'Prefer: return=representation' makes Supabase return the deleted rows
+      const deleted = await deleteResponse.json();
+      if (!Array.isArray(deleted) || deleted.length === 0) {
+        return new Response(JSON.stringify({ error: 'Short URL not found' }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
       return new Response(JSON.stringify({ success: true, message: 'Short URL deleted' }), {
         headers: { 'Content-Type': 'application/json' }
       });
@@ -532,6 +685,35 @@ async function handleApiShort(request, env) {
   });
 }
 
+// Append the incoming query string (e.g. "?r_c=HM123") to the destination,
+// keeping any #fragment intact. The destination's own params always win:
+// an incoming param whose name the destination already uses is dropped, so a
+// visitor can add params but never override or duplicate the stored ones.
+// Raw strings are joined so the original encoding is preserved.
+function appendQuery(destination, search) {
+  const dest = destination.trim();
+  const extra = search.replace(/^\?/, '');
+  if (!extra) return dest;
+
+  const hashIndex = dest.indexOf('#');
+  const base = hashIndex === -1 ? dest : dest.slice(0, hashIndex);
+  const hash = hashIndex === -1 ? '' : dest.slice(hashIndex);
+
+  const queryIndex = base.indexOf('?');
+  const path = queryIndex === -1 ? base : base.slice(0, queryIndex);
+  const destPairs = queryIndex === -1 ? [] : base.slice(queryIndex + 1).split('&').filter(Boolean);
+
+  const keyOf = (pair) => {
+    const key = pair.split('=')[0].replace(/\+/g, ' ');
+    try { return decodeURIComponent(key); } catch { return key; }
+  };
+  const destKeys = new Set(destPairs.map(keyOf));
+  const newPairs = extra.split('&').filter((pair) => pair && !destKeys.has(keyOf(pair)));
+
+  const pairs = [...destPairs, ...newPairs];
+  return pairs.length ? `${path}?${pairs.join('&')}${hash}` : path + hash;
+}
+
 async function handleRedirect(request, env, shortCode) {
   try {
     const data = await getShortUrl(env, shortCode);
@@ -540,8 +722,8 @@ async function handleRedirect(request, env, shortCode) {
       return handle404();
     }
     
-    // Redirect to original URL
-    return Response.redirect(data.original_url, 302);
+    // Redirect to original URL, carrying over any query string from the short link
+    return Response.redirect(appendQuery(data.original_url, new URL(request.url).search), 302);
     
   } catch (error) {
     return new Response(`Error: ${error.message}`, { status: 500 });
@@ -565,10 +747,7 @@ function handle404() {
 </html>
   `;
   
-  return new Response(html, {
-    status: 404,
-    headers: { 'Content-Type': 'text/html' }
-  });
+  return htmlResponse(html, 404);
 }
 
 function handleApiDocs(request) {
@@ -659,9 +838,7 @@ Content-Type: application/json</pre>
 </html>
   `;
   
-  return new Response(html, {
-    headers: { 'Content-Type': 'text/html' }
-  });
+  return htmlResponse(html);
 }
 
 // Main Worker
@@ -688,7 +865,13 @@ export default {
     }
     
     // Short code redirect (any other path)
-    const shortCode = path.substring(1); // Remove leading slash
+    // Decode the path so codes are looked up as stored (e.g. "%2D" -> "-")
+    let shortCode;
+    try {
+      shortCode = decodeURIComponent(path.substring(1)); // Remove leading slash
+    } catch {
+      return handle404(); // Malformed percent-encoding
+    }
     
     if (shortCode) {
       return handleRedirect(request, env, shortCode);

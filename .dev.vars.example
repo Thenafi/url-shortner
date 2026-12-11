@@ -10,6 +10,8 @@ BASIC_AUTH_PASS=your-secure-password-here
 API_SECRET=your-api-secret-key-here
 
 # Supabase Configuration
-# Get these from: Supabase Dashboard → Settings → API
+# Get these from: Supabase Dashboard → Settings → API Keys
+# SUPABASE_KEY must be the service_role key (Legacy API keys tab), NOT the anon key:
+# the database gives the anon key no access. Keep it secret.
 SUPABASE_URL=https://xxxxxxxxxxxx.supabase.co
-SUPABASE_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.your-supabase-anon-key-here
+SUPABASE_KEY=your-supabase-service-role-key-here

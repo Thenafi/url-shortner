@@ -29,7 +29,11 @@ A simple Cloudflare Worker-based URL shortener with Supabase backend. Zero CSS, 
 2. Go to **SQL Editor** and run the contents of `supabase-schema.sql`
 3. Get your credentials:
    - **Project URL**: Settings → API → Project URL
-   - **API Key**: Settings → API → Project API keys → `anon` `public`
+   - **API Key**: Settings → API Keys → Legacy API keys → `service_role` (secret)
+
+   Use the `service_role` key, **not** the `anon` public key. The schema gives the
+   public key no access at all, so the worker is the only way in. Keep the
+   `service_role` key only in the worker's secrets: it bypasses Row Level Security.
 
 ### 2. Cloudflare Worker Setup
 
@@ -148,7 +152,13 @@ The Supabase table structure:
 - `/short` UI uses HTTP Basic Authentication
 - `/api-short` uses API key authentication (separate from basic auth)
 - All secrets are stored as encrypted environment variables in Cloudflare
-- Supabase Row Level Security (RLS) enabled
+- Supabase Row Level Security (RLS) enabled with no policies: the public `anon` key has no access; only the worker (using the `service_role` key) can read or write
+- `/short` forms reject cross-site submissions (CSRF protection via the `Origin` / `Sec-Fetch-Site` headers)
+- All values shown on `/short` pages are HTML-escaped
+- Destination URLs must be absolute `http://` or `https://` URLs
+- Custom short codes may only use letters, numbers, `-` and `_` (max 64); `short`, `api-short` and `api-docs` are reserved
+- Random short codes use `crypto.getRandomValues`
+- Any query string on a short link (e.g. `?r_c=HM123`) is passed on to the destination; parameters already in the stored URL are never overridden
 
 ## Local Development
 

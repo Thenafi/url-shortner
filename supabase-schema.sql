@@ -11,12 +11,12 @@ CREATE TABLE IF NOT EXISTS short_urls (
 -- Create index on short_code for faster lookups
 CREATE INDEX IF NOT EXISTS idx_short_urls_code ON short_urls(short_code);
 
--- Enable Row Level Security (optional, recommended for security)
+-- Lock the table down: RLS on, with NO policies.
+-- The public `anon` key (and signed-in `authenticated` users) get no access at all.
+-- Only the Cloudflare Worker can read and write, using the `service_role` key,
+-- which bypasses RLS. Never put the service_role key in a browser or app.
 ALTER TABLE short_urls ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON short_urls FROM anon, authenticated;
 
--- Create policy to allow all operations (adjust based on your security needs)
--- For a public URL shortener, you might want to allow reads but restrict writes
-CREATE POLICY "Allow all operations" ON short_urls
-    FOR ALL
-    USING (true)
-    WITH CHECK (true);
+-- If you set this up with an older version of this file, remove the open policy:
+DROP POLICY IF EXISTS "Allow all operations" ON short_urls;
